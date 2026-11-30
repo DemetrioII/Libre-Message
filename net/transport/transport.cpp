@@ -148,63 +148,52 @@ FlushResult TLSTransport::accept() {
 
 TLSTransport::TLSTransport(int fd) : fd_(fd), state_(TLSState::Handshaking) {}
 
+// Contacts authenticate the SPKI after TLS, before application messages are
+// accepted. Permit a valid self-signed leaf, not arbitrary chain failures.
+static int verify_contact_certificate(int verified, X509_STORE_CTX *store) {
+  if (verified)
+    return 1;
+  if (X509_STORE_CTX_get_error(store) != X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
+      X509_STORE_CTX_get_error_depth(store) != 0)
+    return 0;
+  X509 *certificate = X509_STORE_CTX_get_current_cert(store);
+  if (!certificate ||
+      X509_cmp_current_time(X509_get0_notBefore(certificate)) >= 0 ||
+      X509_cmp_current_time(X509_get0_notAfter(certificate)) <= 0)
+    return 0;
+  EVP_PKEY *key = X509_get0_pubkey(certificate);
+  return key && X509_verify(certificate, key) == 1;
+}
+
 void TLSTransport::set_role(int is_client) {
-  if (is_client) {
-    ctx_ = SSL_CTX_new(TLS_client_method());
-    if (!ctx_)
-      throw std::runtime_error("SSL_CTX_new failed");
+  if (ctx_ || ssl_)
+    throw std::logic_error("TLS role is already configured");
 
-    SSL_CTX_set_verify(ctx_, SSL_VERIFY_NONE, nullptr);
-    ssl_ = SSL_new(ctx_);
-    if (!ssl_) {
-      SSL_CTX_free(ctx_);
-      ctx_ = nullptr;
-      throw std::runtime_error("SSL_new failed");
-    }
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(
+      SSL_CTX_new(is_client ? TLS_client_method() : TLS_server_method()),
+      SSL_CTX_free);
+  if (!context)
+    throw std::runtime_error("SSL_CTX_new failed");
 
-    if (SSL_set_fd(ssl_, fd_) != 1) {
-      SSL_free(ssl_);
-      ssl_ = nullptr;
+  if (SSL_CTX_use_certificate_file(context.get(), "server.crt", SSL_FILETYPE_PEM) != 1)
+    throw std::runtime_error("failed to load certificate");
+  if (SSL_CTX_use_PrivateKey_file(context.get(), "server.key", SSL_FILETYPE_PEM) != 1)
+    throw std::runtime_error("failed to load private key");
+  if (SSL_CTX_check_private_key(context.get()) != 1)
+    throw std::runtime_error("certificate/key mismatch");
 
-      SSL_CTX_free(ctx_);
-      ctx_ = nullptr;
+  SSL_CTX_set_verify(context.get(),
+      SSL_VERIFY_PEER | (is_client ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT),
+      verify_contact_certificate);
 
-      throw std::runtime_error("SSL_set_fd failed");
-    }
-  } else {
-    ctx_ = SSL_CTX_new(TLS_server_method());
-    if (!ctx_)
-      throw std::runtime_error("SSL_CTX_new failed");
+  std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context.get()), SSL_free);
+  if (!ssl)
+    throw std::runtime_error("SSL_new failed");
+  if (SSL_set_fd(ssl.get(), fd_) != 1)
+    throw std::runtime_error("SSL_set_fd failed");
 
-    if (SSL_CTX_use_certificate_file(ctx_, "server.crt", SSL_FILETYPE_PEM) !=
-        1) {
-      throw std::runtime_error("failed to load certificate");
-    }
-    if (SSL_CTX_use_PrivateKey_file(ctx_, "server.key", SSL_FILETYPE_PEM) !=
-        1) {
-      throw std::runtime_error("failed to load private key");
-    }
-
-    if (SSL_CTX_check_private_key(ctx_) != 1) {
-      throw std::runtime_error("certificate/key mismatch");
-    }
-    ssl_ = SSL_new(ctx_);
-    if (!ssl_) {
-      SSL_CTX_free(ctx_);
-      ctx_ = nullptr;
-      throw std::runtime_error("SSL_new failed");
-    }
-
-    if (SSL_set_fd(ssl_, fd_) != 1) {
-      SSL_free(ssl_);
-      ssl_ = nullptr;
-
-      SSL_CTX_free(ctx_);
-      ctx_ = nullptr;
-
-      throw std::runtime_error("SSL_set_fd failed");
-    }
-  }
+  ctx_ = context.release();
+  ssl_ = ssl.release();
 }
 
 TLSTransport::~TLSTransport() {

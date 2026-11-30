@@ -1,6 +1,7 @@
 #include "net/network/connection.hpp"
 #include "net/network/endpoint.hpp"
 #include "net/transport/transport.hpp"
+#include "tests/tls_test_identity.hpp"
 
 #include <cstddef>
 #include <fcntl.h>
@@ -52,6 +53,8 @@ TEST_F(ConnectionTest, PlainConnectionHasNoTlsFingerprint) {
 }
 
 TEST_F(ConnectionTest, TlsFingerprintBeforeAndDuringHandshakeIsNotEstablished) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
   auto connection = make_connection(Role::Client, true);
   const auto before = connection.peer_fingerprint();
   ASSERT_FALSE(before);
@@ -85,6 +88,8 @@ TEST_F(ConnectionTest, MovePreservesEstablishedState) {
 }
 
 TEST_F(ConnectionTest, TlsClientRoleStartsConnectHandshake) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
   auto connection = make_connection(Role::Client, true);
 
   const auto result = connection.continue_handshake();

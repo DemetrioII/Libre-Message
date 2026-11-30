@@ -28,6 +28,7 @@ cc_test(
 		"-std=c++23",
 	],
 	deps = [
+		"//tests:tls_test_identity",
 		":transport",
 		"//models:models",
 		"@googletest//:gtest_main",

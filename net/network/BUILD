@@ -39,6 +39,7 @@ cc_test(
 		"-std=c++23",
 	],
 	deps = [
+		"//tests:tls_test_identity",
 		":network",
 		"@googletest//:gtest_main",
 	],
@@ -69,6 +70,7 @@ cc_test(
 		"-pthread",
 	],
 	deps = [
+		"//tests:tls_test_identity",
 		":network",
 		"@googletest//:gtest_main",
 	],
@@ -84,8 +86,8 @@ cc_test(
 		"-pthread",
 	],
 	deps = [
+		"//tests:tls_test_identity",
 		":network",
 		"@googletest//:gtest_main",
 	],
 )
-

@@ -53,6 +53,9 @@ void TCPPeer::on_read(ConnectionId id) {
 
       if (on_message_) {
         on_message_(id, std::move(*decoded));
+        std::lock_guard<std::mutex> lock{connection_map_mutex_};
+        if (!id_to_fd_.contains(id))
+          return;
       }
     }
     on_disconnect(id);
@@ -80,6 +83,9 @@ void TCPPeer::on_read(ConnectionId id) {
 
     if (on_message_) {
       on_message_(id, std::move(*decoded));
+      std::lock_guard<std::mutex> lock{connection_map_mutex_};
+      if (!id_to_fd_.contains(id))
+        return;
     }
   }
 
@@ -445,7 +451,8 @@ TCPPeer::peer_fingerprint(ConnectionId id) {
       return std::unexpected(PeerFingerprintError::ConnectionNotFound);
     connection = it->second.connection;
   }
-  // Keep the connection alive without holding the map lock during transport I/O.
+  // Keep the connection alive without holding the map lock during transport
+  // I/O.
   return connection->peer_fingerprint();
 }
 
@@ -518,4 +525,8 @@ void TCPPeer::disconnect(std::string_view host, short port) {
   }
   if (id != kInvalidConnectionId)
     on_disconnect(id);
+}
+
+void TCPPeer::disconnect(ConnectionId connectionId) {
+  on_disconnect(connectionId);
 }

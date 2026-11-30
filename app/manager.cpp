@@ -56,15 +56,61 @@ Manager::Manager(std::string_view host, uint16_t port, int version,
 
   peer_net_.set_sender_id(sender_id_);
   peer_net_.set_disconnect_handler([this](ConnectionId id) {
+    std::lock_guard<std::mutex> lock{authentication_mutex_};
+    authenticated_peers_.erase(id);
     connection_manager_.unregister_by_id(id);
     spdlog::info("removed recipient mapping for connection_id={}", id);
   });
   peer_net_.set_message_handler([this](ConnectionId id, MessageModel message) {
     if (message.is_handshake()) {
-      connection_manager_.register_connection(
-          std::string{message.handshake_sender_id()}, id);
-      spdlog::info("registered peer with id={} on connection_id={}",
-                   message.handshake_sender_id(), id);
+      std::string rejection;
+      {
+        std::lock_guard<std::mutex> lock{authentication_mutex_};
+        const std::string claimed_id{message.handshake_sender_id()};
+        if (authenticated_peers_.contains(id)) {
+          rejection = "repeated handshake";
+        } else if (claimed_id == sender_id_ ||
+                   message.proto().sender_id() != claimed_id) {
+          rejection = "invalid handshake identity";
+        } else if (const auto verified = verify_peer(id, claimed_id); !verified) {
+          switch (verified.error()) {
+          case PeerAuthenticationError::FingerprintUnavailable:
+            rejection = "TLS fingerprint unavailable";
+            break;
+          case PeerAuthenticationError::UnknownContact:
+            rejection = "unknown contact";
+            break;
+          case PeerAuthenticationError::KeyMismatch:
+            rejection = "key mismatch";
+            break;
+          }
+        } else {
+          authenticated_peers_.emplace(id, claimed_id);
+          connection_manager_.register_connection(claimed_id, id);
+          spdlog::info("registered peer with id={} on connection_id={} (authenticated)",
+                       claimed_id, id);
+          return;
+        }
+      }
+      spdlog::warn("peer authentication rejected on connection_id={}: {}", id, rejection);
+      peer_net_.disconnect(id);
+      return;
+    }
+
+    std::string rejection;
+    {
+      std::lock_guard<std::mutex> lock{authentication_mutex_};
+      const auto peer = authenticated_peers_.find(id);
+      if (peer == authenticated_peers_.end())
+        rejection = "message before authentication";
+      else if (message.proto().sender_id() != peer->second)
+        rejection = "sender identity mismatch";
+      else if (!message.is_text())
+        rejection = "unsupported message type";
+    }
+    if (!rejection.empty()) {
+      spdlog::warn("peer message rejected on connection_id={}: {}", id, rejection);
+      peer_net_.disconnect(id);
       return;
     }
     if (message.is_for(session_info_.session_id))
@@ -164,4 +210,26 @@ Manager::check_contact(std::string_view user_id,
   } else {
     return ContactCheckResult::KeyMismatch;
   }
+}
+
+std::expected<void, PeerAuthenticationError>
+Manager::verify_peer(ConnectionId connection_id,
+                     std::string_view claimed_user_id) {
+  const auto fingerprint = peer_net_.peer_fingerprint(connection_id);
+
+  if (!fingerprint.has_value()) {
+    return std::unexpected(PeerAuthenticationError::FingerprintUnavailable);
+  }
+
+  const auto trusted = trusted_contacts_.find(claimed_user_id);
+
+  if (!trusted.has_value()) {
+    return std::unexpected(PeerAuthenticationError::UnknownContact);
+  }
+
+  if (*trusted != *fingerprint) {
+    return std::unexpected(PeerAuthenticationError::KeyMismatch);
+  }
+
+  return {};
 }

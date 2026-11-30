@@ -7,6 +7,7 @@
 #include "net/network/peer.hpp"
 #include <expected>
 #include <mutex>
+#include <unordered_map>
 
 enum class ManagerError { ConnectFailed };
 
@@ -16,12 +17,21 @@ enum class ContactCheckResult {
   KeyMismatch,
 };
 
+enum class PeerAuthenticationError {
+  FingerprintUnavailable,
+  UnknownContact,
+  KeyMismatch,
+};
+
 class Manager {
   SessionInfo session_info_;
   ConnectionManager connection_manager_;
   TrustedContacts trusted_contacts_;
-  TCPPeer peer_net_;
+  // These members must outlive peer_net_ and its event-loop callbacks.
+  std::mutex authentication_mutex_;
+  std::unordered_map<ConnectionId, std::string> authenticated_peers_;
   std::string sender_id_;
+  TCPPeer peer_net_;
 
   std::mutex send_mutex_;
 
@@ -49,4 +59,7 @@ public:
 
   std::expected<ContactCheckResult, ContactError>
   check_contact(std::string_view user_id, std::string_view fingerprint) const;
+
+  std::expected<void, PeerAuthenticationError>
+  verify_peer(ConnectionId, std::string_view claimed_user_id);
 };

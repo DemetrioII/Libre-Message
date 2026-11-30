@@ -19,6 +19,10 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "models/framer.hpp"
+#include "models/message_codec.hpp"
+#include <memory>
+#include <openssl/ssl.h>
 
 namespace {
 
@@ -154,6 +158,73 @@ bool write_all(int fd, const std::string &data) {
     return true;
 }
 
+// Deliberately low-level test peer: can omit/spoof application handshakes.
+class RawTlsClient {
+    int fd_{-1};
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context_{
+        SSL_CTX_new(TLS_client_method()), SSL_CTX_free};
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, SSL_free};
+
+public:
+    bool connect_to(uint16_t port, const std::filesystem::path &identity,
+                    bool present_certificate = true) {
+        if (!context_)
+            return false;
+        SSL_CTX_set_verify(context_.get(), SSL_VERIFY_NONE, nullptr);
+        if (present_certificate &&
+            (SSL_CTX_use_certificate_file(context_.get(), (identity / "server.crt").c_str(),
+                                           SSL_FILETYPE_PEM) != 1 ||
+             SSL_CTX_use_PrivateKey_file(context_.get(), (identity / "server.key").c_str(),
+                                          SSL_FILETYPE_PEM) != 1))
+            return false;
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0)
+            return false;
+        timeval timeout{2, 0};
+        if (::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+            return false;
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(port);
+        if (::connect(fd_, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+            return false;
+        ssl_.reset(SSL_new(context_.get()));
+        return ssl_ && SSL_set_fd(ssl_.get(), fd_) == 1 && SSL_connect(ssl_.get()) == 1;
+    }
+
+    bool send_frames(std::initializer_list<std::vector<std::byte>> frames) {
+        std::vector<std::byte> bytes;
+        for (const auto &frame : frames)
+            bytes.insert(bytes.end(), frame.begin(), frame.end());
+        return SSL_write(ssl_.get(), bytes.data(), bytes.size()) ==
+               static_cast<int>(bytes.size());
+    }
+
+    ~RawTlsClient() {
+        ssl_.reset();
+        if (fd_ >= 0)
+            ::close(fd_);
+    }
+};
+
+std::vector<std::byte> handshake_frame(const std::string &id) {
+    libre_message::Message message;
+    message.set_sender_id(id);
+    message.mutable_handshake()->set_sender_id(id);
+    return Framer::frame(MessageCodec::encode(MessageModel(std::move(message))));
+}
+
+std::vector<std::byte> text_frame(const std::string &sender, const std::string &recipient,
+                                 const std::string &text) {
+    libre_message::Message message;
+    message.set_sender_id(sender);
+    message.set_recipient_id(recipient);
+    message.mutable_text()->set_text(text);
+    return Framer::frame(MessageCodec::encode(MessageModel(std::move(message))));
+}
+
 class E2ETest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -178,19 +249,15 @@ protected:
     }
 
     bool make_certs() {
-        const auto crt = work_ / "a" / "server.crt";
-        const auto key = work_ / "a" / "server.key";
-        std::string command =
-            "openssl req -x509 -newkey rsa:2048 -nodes -days 1 "
-            "-subj /CN=localhost -keyout " +
-            shell_quote(key) + " -out " + shell_quote(crt) +
-            " >/dev/null 2>&1";
-        if (std::system(command.c_str()) != 0) {
-            return false;
-        }
-        for (const char *name : {"b", "c"}) {
-            std::filesystem::copy_file(crt, work_ / name / "server.crt");
-            std::filesystem::copy_file(key, work_ / name / "server.key");
+        for (const char *name : {"a", "b", "c"}) {
+            const auto dir = work_ / name;
+            const std::string command =
+                "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 "
+                "-nodes -days 1 -subj /CN=localhost -keyout " +
+                shell_quote(dir / "server.key") + " -out " +
+                shell_quote(dir / "server.crt") + " >/dev/null 2>&1";
+            if (std::system(command.c_str()) != 0)
+                return false;
         }
         return true;
     }
@@ -233,6 +300,39 @@ protected:
     void send_cmd(Proc &proc, const std::string &line) {
         ASSERT_GE(proc.stdin_fd, 0);
         ASSERT_TRUE(write_all(proc.stdin_fd, line + "\n"));
+    }
+
+    bool exchange_contacts(Proc &first, const char *first_name,
+                           Proc &second, const char *second_name) {
+        const auto first_png = work_ / (std::string(first_name) + "-contact.png");
+        const auto second_png = work_ / (std::string(second_name) + "-contact.png");
+        send_cmd(first, "contact-export " + first_png.string());
+        send_cmd(second, "contact-export " + second_png.string());
+        if (!wait_for(first, "Contact QR exported to " + first_png.string(), 5000) ||
+            !wait_for(second, "Contact QR exported to " + second_png.string(), 5000))
+            return false;
+        send_cmd(first, "contact-import " + second_png.string() + "\nyes");
+        send_cmd(second, "contact-import " + first_png.string() + "\nyes");
+        return wait_for(first, "Trusted contact saved: " + read_id(work_ / second_name), 5000) &&
+               wait_for(second, "Trusted contact saved: " + read_id(work_ / first_name), 5000);
+    }
+
+    bool prepare_authenticated_raw_peer(uint16_t &port_a, std::string &id_a,
+                                        std::string &id_b) {
+        const auto ports = reserve_two_ports();
+        port_a = ports.first;
+        if (!port_a || !ports.second)
+            return false;
+        a_ = start(work_ / "a", port_a);
+        b_ = start(work_ / "b", ports.second);
+        if (!wait_for(a_, "Listening on 127.0.0.1:", 5000) ||
+            !wait_for(b_, "Listening on 127.0.0.1:", 5000) ||
+            !exchange_contacts(a_, "a", b_, "b"))
+            return false;
+        id_a = read_id(work_ / "a");
+        id_b = read_id(work_ / "b");
+        stop(b_);
+        return true;
     }
 
     bool wait_for(const Proc &proc, const std::string &needle, int timeout_ms) {
@@ -403,6 +503,7 @@ TEST_F(E2ETest, TwoPeersExchangeMessages) {
     ASSERT_EQ(id_b.size(), 16u) << "unexpected user id: '" << id_b << "'";
     ASSERT_NE(id_a, id_b) << "separate working directories must produce distinct ids";
 
+    ASSERT_TRUE(exchange_contacts(a_, "a", b_, "b"));
     send_cmd(b_, "connect " + std::to_string(port_a));
     ASSERT_TRUE(wait_for(a_, "registered peer with id=" + id_b, 8000))
         << "A log:\n" << read_file(a_.out) << "\nB log:\n" << read_file(b_.out);
@@ -438,6 +539,7 @@ TEST_F(E2ETest, PeerCanReconnectAfterDisconnect) {
     ASSERT_EQ(id_a.size(), 16u);
     ASSERT_EQ(id_b.size(), 16u);
 
+    ASSERT_TRUE(exchange_contacts(a_, "a", b_, "b"));
     send_cmd(b_, "connect " + std::to_string(port_a));
     ASSERT_TRUE(wait_for(a_, "registered peer with id=" + id_b, 8000))
         << "A log:\n" << read_file(a_.out) << "\nB log:\n" << read_file(b_.out);
@@ -458,6 +560,7 @@ TEST_F(E2ETest, PeerCanReconnectAfterDisconnect) {
     ASSERT_EQ(id_c.size(), 16u);
     ASSERT_NE(id_c, id_a);
 
+    ASSERT_TRUE(exchange_contacts(a_, "a", c_, "c"));
     send_cmd(c_, "connect " + std::to_string(port_a));
     ASSERT_TRUE(wait_for(a_, "registered peer with id=" + id_c, 8000))
         << "A log:\n" << read_file(a_.out) << "\nC log:\n" << read_file(c_.out);
@@ -487,6 +590,7 @@ TEST_F(E2ETest, StaleRecipientMappingIsRemovedOnDisconnect) {
     ASSERT_TRUE(is_valid_user_id(id_a));
     ASSERT_TRUE(is_valid_user_id(id_b));
 
+    ASSERT_TRUE(exchange_contacts(a_, "a", b_, "b"));
     send_cmd(b_, "connect " + std::to_string(port_a));
     ASSERT_TRUE(wait_for(a_, "registered peer with id=" + id_b, 8000))
         << "A log:\n" << read_file(a_.out) << "\nB log:\n" << read_file(b_.out);
@@ -508,6 +612,7 @@ TEST_F(E2ETest, StaleRecipientMappingIsRemovedOnDisconnect) {
     ASSERT_NE(id_c, id_a);
     ASSERT_NE(id_c, id_b);
 
+    ASSERT_TRUE(exchange_contacts(a_, "a", c_, "c"));
     send_cmd(c_, "connect " + std::to_string(port_a));
     ASSERT_TRUE(wait_for(a_, "registered peer with id=" + id_c, 8000))
         << "A log:\n" << read_file(a_.out) << "\nC log:\n" << read_file(c_.out);
@@ -521,6 +626,96 @@ TEST_F(E2ETest, StaleRecipientMappingIsRemovedOnDisconnect) {
     send_cmd(a_, "send " + id_c + " hello_to_c");
     ASSERT_TRUE(wait_for(c_, "message from " + id_a + " for me: hello_to_c", 5000))
         << read_file(c_.out);
+}
+
+TEST_F(E2ETest, UnknownContactIsRejectedWithoutRegistration) {
+    const auto [port_a, port_b] = reserve_two_ports();
+    ASSERT_NE(port_a, 0);
+    ASSERT_NE(port_b, 0);
+    a_ = start(work_ / "a", port_a);
+    b_ = start(work_ / "b", port_b);
+    ASSERT_TRUE(wait_for(a_, "Listening on 127.0.0.1:", 5000));
+    ASSERT_TRUE(wait_for(b_, "Listening on 127.0.0.1:", 5000));
+    send_cmd(b_, "connect " + std::to_string(port_a));
+    ASSERT_TRUE(wait_for(a_, "unknown contact", 5000)) << read_file(a_.out);
+    EXPECT_EQ(read_file(a_.out).find("registered peer with id="), std::string::npos);
+    send_cmd(a_, "send " + read_id(work_ / "b") + " forbidden_unknown");
+    ASSERT_TRUE(wait_for(a_, "no connection registered for recipient", 5000));
+}
+
+TEST_F(E2ETest, TrustedIdWithDifferentTlsKeyIsRejected) {
+    uint16_t port = 0;
+    std::string id_a, id_b;
+    ASSERT_TRUE(prepare_authenticated_raw_peer(port, id_a, id_b));
+    RawTlsClient attacker;
+    ASSERT_TRUE(attacker.connect_to(port, work_ / "c"));
+    ASSERT_TRUE(attacker.send_frames({handshake_frame(id_b),
+        text_frame(id_b, id_a, "forbidden_changed_key")}));
+    ASSERT_TRUE(wait_for(a_, "key mismatch", 5000)) << read_file(a_.out);
+    EXPECT_EQ(read_file(a_.out).find("registered peer with id="), std::string::npos);
+    EXPECT_EQ(read_file(a_.out).find("forbidden_changed_key"), std::string::npos);
+}
+
+TEST_F(E2ETest, TextBeforeApplicationHandshakeIsRejectedEvenForKnownTlsKey) {
+    uint16_t port = 0;
+    std::string id_a, id_b;
+    ASSERT_TRUE(prepare_authenticated_raw_peer(port, id_a, id_b));
+    RawTlsClient attacker;
+    ASSERT_TRUE(attacker.connect_to(port, work_ / "b"));
+    ASSERT_TRUE(attacker.send_frames({text_frame(id_b, id_a, "forbidden_early_text"),
+                                      handshake_frame(id_b)}));
+    ASSERT_TRUE(wait_for(a_, "message before authentication", 5000)) << read_file(a_.out);
+    const auto output = read_file(a_.out);
+    EXPECT_EQ(output.find("registered peer with id="), std::string::npos);
+    EXPECT_EQ(output.find("forbidden_early_text"), std::string::npos);
+}
+
+TEST_F(E2ETest, AuthenticatedConnectionCannotSpoofMessageSender) {
+    uint16_t port = 0;
+    std::string id_a, id_b;
+    ASSERT_TRUE(prepare_authenticated_raw_peer(port, id_a, id_b));
+    RawTlsClient attacker;
+    ASSERT_TRUE(attacker.connect_to(port, work_ / "b"));
+    ASSERT_TRUE(attacker.send_frames({handshake_frame(id_b),
+        text_frame(id_b, id_a, "allowed_authenticated_text"),
+        text_frame(id_a, id_a, "forbidden_spoofed_text")}));
+    ASSERT_TRUE(wait_for(a_, "sender identity mismatch", 5000)) << read_file(a_.out);
+    const auto output = read_file(a_.out);
+    EXPECT_NE(output.find("message from " + id_b + " for me: allowed_authenticated_text"),
+              std::string::npos);
+    EXPECT_EQ(output.find("forbidden_spoofed_text"), std::string::npos);
+    ASSERT_TRUE(wait_for(a_, "removed recipient mapping", 5000));
+    send_cmd(a_, "send " + id_b + " forbidden_stale_route");
+    ASSERT_TRUE(wait_for(a_, "no connection registered for recipient", 5000));
+}
+
+TEST_F(E2ETest, RepeatedHandshakeCannotChangeAuthenticatedIdentity) {
+    uint16_t port = 0;
+    std::string id_a, id_b;
+    ASSERT_TRUE(prepare_authenticated_raw_peer(port, id_a, id_b));
+    RawTlsClient attacker;
+    ASSERT_TRUE(attacker.connect_to(port, work_ / "b"));
+    ASSERT_TRUE(attacker.send_frames({handshake_frame(id_b),
+        handshake_frame("0123456789abcdef"),
+        text_frame(id_b, id_a, "forbidden_after_second_handshake")}));
+    ASSERT_TRUE(wait_for(a_, "repeated handshake", 5000)) << read_file(a_.out);
+    const auto output = read_file(a_.out);
+    EXPECT_NE(output.find("registered peer with id=" + id_b), std::string::npos);
+    EXPECT_EQ(output.find("registered peer with id=0123456789abcdef"), std::string::npos);
+    EXPECT_EQ(output.find("forbidden_after_second_handshake"), std::string::npos);
+}
+
+TEST_F(E2ETest, TlsClientWithoutCertificateIsRejected) {
+    const auto port = reserve_two_ports().first;
+    ASSERT_NE(port, 0);
+    a_ = start(work_ / "a", port);
+    ASSERT_TRUE(wait_for(a_, "Listening on 127.0.0.1:", 5000));
+    RawTlsClient anonymous;
+    // TLS 1.3 may return success on the client before it receives the server's
+    // rejection alert. The decisive result is on the receiving application.
+    anonymous.connect_to(port, work_ / "b", false);
+    ASSERT_TRUE(wait_for(a_, "SSL_accept failed", 5000)) << read_file(a_.out);
+    EXPECT_EQ(read_file(a_.out).find("registered peer with id="), std::string::npos);
 }
 
 TEST_F(E2ETest, UserIdPersistsAcrossRestarts) {

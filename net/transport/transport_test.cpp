@@ -1,6 +1,7 @@
 #include "models/framer.hpp"
 #include "net/transport/receivebuffer.hpp"
 #include "net/transport/sendbuffer.hpp"
+#include "tests/tls_test_identity.hpp"
 
 #include <fcntl.h>
 #include <chrono>
@@ -55,6 +56,115 @@ TEST_F(TransportTest, SingleFrame) {
 
 namespace {
 
+TEST_F(TransportTest, BothTlsRolesRequireCertificateAndCanRetryAfterFailure) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
+  for (int role : {0, 1}) {
+    SCOPED_TRACE(role);
+    TLSTransport transport(fds_[0]);
+    std::filesystem::rename("server.crt", "saved.crt");
+    EXPECT_THROW(transport.set_role(role), std::runtime_error);
+    std::filesystem::rename("saved.crt", "server.crt");
+    EXPECT_NO_THROW(transport.set_role(role));
+    EXPECT_THROW(transport.set_role(role), std::logic_error);
+  }
+}
+
+TEST_F(TransportTest, BothTlsRolesRequirePrivateKeyAndCanRetryAfterFailure) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
+  for (int role : {0, 1}) {
+    SCOPED_TRACE(role);
+    TLSTransport transport(fds_[0]);
+    std::filesystem::rename("server.key", "saved.key");
+    EXPECT_THROW(transport.set_role(role), std::runtime_error);
+    std::filesystem::rename("saved.key", "server.key");
+    EXPECT_NO_THROW(transport.set_role(role));
+  }
+}
+
+TEST_F(TransportTest, BothTlsRolesRejectMismatchedPrivateKey) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
+  {
+    TestTlsIdentity other;
+    ASSERT_TRUE(other.create());
+    std::filesystem::copy_file(other.directory() / "server.key",
+        identity.directory() / "server.key",
+        std::filesystem::copy_options::overwrite_existing);
+  }
+  for (int role : {0, 1}) {
+    SCOPED_TRACE(role);
+    TLSTransport transport(fds_[0]);
+    EXPECT_THROW(transport.set_role(role), std::runtime_error);
+  }
+}
+
+TEST_F(TransportTest, TlsRejectsExpiredAndNotYetValidCertificatesInBothRoles) {
+  for (bool local_is_client : {false, true}) {
+    for (bool expired : {false, true}) {
+      SCOPED_TRACE(local_is_client);
+      SCOPED_TRACE(expired);
+      TestTlsIdentity local_identity;
+      ASSERT_TRUE(local_identity.create());
+      TestTlsIdentity remote_identity;
+      ASSERT_TRUE(remote_identity.create(expired ? -7200 : 3600,
+                                         expired ? -3600 : 7200));
+      std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(
+          SSL_CTX_new(local_is_client ? TLS_server_method() : TLS_client_method()),
+          SSL_CTX_free);
+      ASSERT_TRUE(context);
+      SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+      ASSERT_EQ(SSL_CTX_use_certificate_file(context.get(), "server.crt", SSL_FILETYPE_PEM), 1);
+      ASSERT_EQ(SSL_CTX_use_PrivateKey_file(context.get(), "server.key", SSL_FILETYPE_PEM), 1);
+      std::unique_ptr<SSL, decltype(&SSL_free)> remote(SSL_new(context.get()), SSL_free);
+      ASSERT_TRUE(remote);
+
+      // Each attempt uses a fresh socketpair; failed TLS records must not leak
+      // into the next case. Keep both fds open until the SSL objects are freed.
+      struct SocketPair {
+        int fds[2]{-1, -1};
+        ~SocketPair() {
+          for (int fd : fds)
+            if (fd >= 0)
+              ::close(fd);
+        }
+      } pair;
+      ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair.fds), 0);
+      std::filesystem::current_path(local_identity.directory());
+      {
+        TLSTransport local(pair.fds[0]);
+        local.set_role(local_is_client);
+        ASSERT_EQ(SSL_set_fd(remote.get(), pair.fds[1]), 1);
+        bool rejected = false;
+        bool remote_finished = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!rejected && std::chrono::steady_clock::now() < deadline) {
+          const auto result = local_is_client ? local.connect() : local.accept();
+          if (result.status == IOStatus::Error) {
+            rejected = true;
+            break;
+          }
+          ASSERT_NE(result.status, IOStatus::Complete);
+          if (!remote_finished) {
+            const int remote_result = local_is_client ? SSL_accept(remote.get())
+                                                      : SSL_connect(remote.get());
+            if (remote_result == 1) {
+              remote_finished = true;
+            } else {
+              const int error = SSL_get_error(remote.get(), remote_result);
+              ASSERT_TRUE(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE);
+            }
+          }
+        }
+        EXPECT_TRUE(rejected);
+        EXPECT_EQ(local.state(), TLSState::Error);
+      }
+      remote.reset();
+    }
+  }
+}
+
 TEST_F(TransportTest, PeerFingerprintBeforeTlsSetupReturnsNotEstablished) {
   TLSTransport transport(fds_[0]);
   const auto result = transport.peer_fingerprint();
@@ -63,6 +173,8 @@ TEST_F(TransportTest, PeerFingerprintBeforeTlsSetupReturnsNotEstablished) {
 }
 
 TEST_F(TransportTest, PeerFingerprintBeforeHandshakeReturnsNotEstablished) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
   TLSTransport transport(fds_[0]);
   transport.set_role(1);
   const auto result = transport.peer_fingerprint();
@@ -71,7 +183,9 @@ TEST_F(TransportTest, PeerFingerprintBeforeHandshakeReturnsNotEstablished) {
 }
 
 TEST_F(TransportTest, PeerFingerprintUsesEstablishedPeersCertificate) {
-  // An in-memory TLS server avoids certificate files and changes to the cwd.
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
+  // The independent in-memory server presents a different key from the client.
   std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
       EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
   ASSERT_TRUE(key);
@@ -94,6 +208,11 @@ TEST_F(TransportTest, PeerFingerprintUsesEstablishedPeersCertificate) {
   ASSERT_TRUE(context);
   ASSERT_EQ(SSL_CTX_use_certificate(context.get(), cert.get()), 1);
   ASSERT_EQ(SSL_CTX_use_PrivateKey(context.get(), key.get()), 1);
+  // This test accepts its fresh self-signed client cert, but requires the client
+  // to actually present it and prove possession of the corresponding key.
+  SSL_CTX_set_verify(context.get(),
+      SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+      [](int, X509_STORE_CTX *) { return 1; });
   std::unique_ptr<SSL, decltype(&SSL_free)> server(SSL_new(context.get()), SSL_free);
   ASSERT_TRUE(server);
   ASSERT_EQ(SSL_set_fd(server.get(), fds_[1]), 1);
@@ -127,6 +246,21 @@ TEST_F(TransportTest, PeerFingerprintUsesEstablishedPeersCertificate) {
   const auto actual = client.peer_fingerprint();
   ASSERT_TRUE(actual);
   EXPECT_EQ(*actual, *expected);
+  std::unique_ptr<X509, decltype(&X509_free)> received_client_cert(
+      SSL_get1_peer_certificate(server.get()), X509_free);
+  ASSERT_TRUE(received_client_cert);
+  std::unique_ptr<BIO, decltype(&BIO_free)> client_cert_file(
+      BIO_new_file("server.crt", "r"), BIO_free);
+  ASSERT_TRUE(client_cert_file);
+  std::unique_ptr<X509, decltype(&X509_free)> local_client_cert(
+      PEM_read_bio_X509(client_cert_file.get(), nullptr, nullptr, nullptr), X509_free);
+  ASSERT_TRUE(local_client_cert);
+  const auto client_expected = certificate_fingerprint(local_client_cert.get());
+  ASSERT_TRUE(client_expected);
+  const auto client_received = certificate_fingerprint(received_client_cert.get());
+  ASSERT_TRUE(client_received);
+  EXPECT_EQ(*client_received, *client_expected);
+  EXPECT_NE(*client_received, *actual);
   // Querying twice must neither consume nor prematurely free the certificate.
   EXPECT_EQ(client.peer_fingerprint(), actual);
 

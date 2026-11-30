@@ -1,4 +1,5 @@
 #include "net/network/peer.hpp"
+#include "tests/tls_test_identity.hpp"
 
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
@@ -71,6 +72,8 @@ std::uint16_t reserve_port() {
 }
 
 TEST(TCPPeerTimeoutTest, EstablishmentTimeoutFiresForSilentTlsServer) {
+  TestTlsIdentity identity;
+  ASSERT_TRUE(identity.create());
   std::uint16_t port = 0;
   ScopedFd listener(make_silent_listener(port));
   ASSERT_GE(listener.get(), 0);

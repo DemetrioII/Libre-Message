@@ -85,4 +85,6 @@ public:
   set_message_handler(std::function<void(ConnectionId, MessageModel)> handler);
 
   void set_disconnect_handler(std::function<void(ConnectionId)> handler);
+
+  void disconnect(ConnectionId connectionId);
 };
