@@ -1,4 +1,5 @@
 #include "app/manager.hpp"
+#include "app/tls_identity.hpp"
 #include "models/message_codec.hpp"
 #include <expected>
 #include <fstream>
@@ -8,6 +9,13 @@
 
 static constexpr const char *kUserIdFile = "user_id";
 static constexpr const char *kTrustedContactsFile = "trusted_contacts";
+
+static std::string_view ensure_identity_before_peer(std::string_view host,
+                                                   bool use_tls) {
+  if (use_tls && !ensure_tls_identity("server.crt", "server.key"))
+    throw std::runtime_error("Cannot create or validate TLS identity");
+  return host;
+}
 
 static bool is_valid_user_id(const std::vector<std::byte> &id) {
   for (std::byte b : id) {
@@ -43,7 +51,8 @@ static SessionInfo load_or_create_session() {
 Manager::Manager(std::string_view host, uint16_t port, int version,
                  bool use_tls)
     : session_info_(load_or_create_session()),
-      peer_net_(host, port, version, use_tls) {
+      peer_net_(ensure_identity_before_peer(host, use_tls), port, version,
+                use_tls) {
   for (std::byte b : session_info_.session_id)
     sender_id_.push_back(static_cast<char>(b));
 

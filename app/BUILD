@@ -14,6 +14,7 @@ cc_library(
 		"trusted_contacts.hpp",
 		"contact_invitation.hpp",
 		"contact_qr.hpp",
+		"tls_identity.hpp",
 	],
 	srcs = [
 		"manager.cpp",
@@ -22,6 +23,7 @@ cc_library(
 		"trusted_contacts.cpp",
 		"contact_invitation.cpp",
 		"contact_qr.cpp",
+		"tls_identity.cpp",
 	],
 	deps = [
 		"//models/proto:message_cc_proto",
@@ -71,5 +73,15 @@ cc_test(
 		"@googletest//:gtest_main",
 		"@qrcodegen//:qrcodegen",
 		"@stb//:stb_image_write",
+	],
+)
+
+cc_test(
+	name = "tls_identity_test",
+	srcs = ["tls_identity_test.cpp"],
+	copts = ["-std=c++23"],
+	deps = [
+		":business",
+		"@googletest//:gtest_main",
 	],
 )
